@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local output
+out/Operation_VTB.sqlite
+out/X_Operation_VTB.xlsx
+out/*.xlsx
+
+# OS
+.DS_Store
+Thumbs.db
