@@ -321,33 +321,48 @@ def map_event_dds2(op_type: str, note: str, amount: Optional[Decimal]) -> Option
     n = (note or "").strip()
     tl = t.lower()
     nl = n.lower()
-    # Явно игнорируем строку "Вознаграждение Брокера"
+    # Игнор: не импортируем эти строки из DDS
+    if ("сальдо расч" in tl and ("ценн" in tl or "иностр" in tl)):
+        return None
     if "вознаграждение брокера" in tl or "вознаграждение брокера" in nl:
         return None
-    # Ignore by robust substrings
-    if ("сальдо расчётов по сделкам с ценными бумагами" in tl) or ("сальдо расчётов по сделкам с иностранной валютой" in tl):
-        return None
+
+    # Четкие правила маппинга по "Тип операции" и "Комментарий"
     if "зачисление денежных средств" in tl:
         return "CASH_IN"
-    if "списание денежных средств" in tl and "вывод денежных средств" in nl:
-        return "CASH_OUT"
-    if ("купонный доход" in tl) or ("дивиденды" in tl) or ("перераспределение доходов" in tl):
+
+    if "купонный доход" in tl:
         return "DIVIDEND"
+
+    if "дивиденды" in tl:
+        return "DIVIDEND"
+
     if "погашение ценных бумаг" in tl:
-        if "част.погаш." in nl:
-            return "AMORTISATION"
-        if "ден.ср-ва от погаш." in nl:
+        # REPAYMENT: по сигнатурам в комментарии
+        if ("ден.ср-ва от погаш. номин.ст-ти обл" in nl) or ("погашение номинальной стоимости облигаций" in nl):
             return "REPAYMENT"
-        return "REPAYMENT"
-    if "ндфл" in tl:
-        if amount is not None and amount < 0:
-            return "FEE"
-        if amount is not None and amount > 0:
-            return "CASH_GAIN"
-        return "FEE"
-    if amount is not None and amount < 0:
+        # AMORTISATION: частичное погашение
+        if "част.погаш.номин. обл" in nl:
+            return "AMORTISATION"
+        # Если сигнатур нет — трактуем как прочий расход
         return "CASH_EXPENSE"
-    return t or None
+
+    if "списание денежных средств" in tl:
+        return "CASH_OUT"
+
+    if "ндфл" in tl:
+        return "FEE"
+
+    if "перераспределение доходов" in tl:
+        return "CASH_EXPENSE"
+
+    if "иные операции" in tl:
+        if "част.погаш.номин. обл" in nl:
+            return "DIVIDEND"
+        return "CASH_EXPENSE"
+
+    # По умолчанию — расход (неописанные правила)
+    return "CASH_EXPENSE"
 
 
 def parse_name_index_symbol(full: str) -> Tuple[str, str, str]:
@@ -486,14 +501,38 @@ def enrich_from_note(row: Dict[str, Any], note: str, idx_by: Dict[str, Dict[str,
             row["Index"] = row.get("Index") or triple[1]
             row["Symbol"] = row.get("Symbol") or triple[2]
             return
+        # Если по ISIN не нашли в индексе, заполним хотя бы Symbol и попробуем извлечь имя эмитента из текста
+        row["Symbol"] = row.get("Symbol") or token
+        # Попробуем вытащить имя между «облигациям/обл.» и ISIN/индексом
+        m_name1 = re.search(r"облигац[ияем]{0,2}\s+([^,\n\r]+?)\s+ISIN", text, flags=re.IGNORECASE)
+        if not m_name1:
+            m_name1 = re.search(r"по\s+обл\.?\s+([^,\n\r]+?)\s+[A-Z0-9]{1,4}-", text, flags=re.IGNORECASE)
+        if not m_name1:
+            m_name1 = re.search(r"обл\.?\s+([^,\n\r]+?)\s+[A-Z0-9]{1,4}-", text, flags=re.IGNORECASE)
+        if m_name1:
+            issuer = m_name1.group(1).strip().strip('"“”«»')
+            # попробуем найти по нормализованному имени среди BUY/SELL
+            key_guess = normalize_name_key(issuer)
+            triple2 = idx_by.get("name", {}).get(key_guess)
+            if triple2:
+                row["Name"] = row.get("Name") or triple2[0]
+                row["Index"] = row.get("Index") or triple2[1]
+                row["Symbol"] = row.get("Symbol") or triple2[2]
+                return
+            # если не нашли — хотя бы запишем Name эмитента
+            row["Name"] = row.get("Name") or issuer
     m_idx = re.search(r"[A-Z0-9]{1,4}-[A-Z0-9]{2,}-[A-Z0-9-]{3,}", up)
     if m_idx:
-        triple = idx_by.get("index", {}).get(m_idx.group(0))
+        idx_token = m_idx.group(0)
+        triple = idx_by.get("index", {}).get(idx_token)
         if triple:
             row["Name"] = row.get("Name") or triple[0]
             row["Index"] = row.get("Index") or triple[1]
             row["Symbol"] = row.get("Symbol") or triple[2]
             return
+        else:
+            # Если точного совпадения нет — хотя бы заполним Index значением из Note
+            row["Index"] = row.get("Index") or idx_token
     # Доп. шаблон индекса без дефисов: например 26233RMFS
     m_idx2 = re.search(r"\b\d{3,}[A-Z]{2,}\b", up)
     if m_idx2:
@@ -509,6 +548,8 @@ def enrich_from_note(row: Dict[str, Any], note: str, idx_by: Dict[str, Dict[str,
             row["Index"] = row.get("Index") or triple[1]
             row["Symbol"] = row.get("Symbol") or triple[2]
             return
+        else:
+            row["Index"] = row.get("Index") or token
     # Фаззи по имени: нормализуем текст заметки и ищем в индексе имён
     note_norm = normalize_name_key(up)
     best_key = None
@@ -593,6 +634,9 @@ def insert_row(conn: sqlite3.Connection, row: Dict[str, Any]) -> int:
     placeholders = ",".join(["?"] * len(COLUMNS))
     col_list = ",".join([f'"{c}"' if c == "Index" else c for c in COLUMNS])
     sql = f"INSERT INTO {TABLE_NAME} ({col_list}) VALUES ({placeholders})"
+    # Значение Currency по умолчанию — RUR, если пусто
+    if not (row.get("Currency") or "").strip():
+        row["Currency"] = "RUR"
     values = [row.get(col) for col in COLUMNS]
     cur = conn.execute(sql, values)
     return cur.lastrowid
