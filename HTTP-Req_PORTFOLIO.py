@@ -5,7 +5,7 @@ import sqlite3
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Iterable, List, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Sequence, Set, Tuple
 
 import pandas as pd
 import requests
@@ -19,6 +19,7 @@ CBR_HEADERS = {
     "Accept": "application/json, text/javascript",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
 }
+LOCAL_CURRENCY_CODES = {"RUB", "RUR", "SUR"}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -83,7 +84,7 @@ def _map_sectype(code: object, faceunit: object | None) -> str | None:
     return "Другие ЦБ"
 
 
-def _to_float(value: object) -> float | None:
+def _to_float(value: Any) -> float | None:
     if value is None:
         return None
     try:
@@ -95,7 +96,7 @@ def _to_float(value: object) -> float | None:
 
 
 def collect_faceunits(descriptions: List[Dict[str, object]]) -> Set[str]:
-    units: Set[str] = {"RUB", "RUR"}
+    units: Set[str] = set(LOCAL_CURRENCY_CODES)
     for row in descriptions:
         if str(row.get("name")).strip().upper() != "FACEUNIT":
             continue
@@ -111,7 +112,7 @@ def fetch_fx_rates(currency_codes: Iterable[str]) -> Dict[str, float]:
     }
     normalized_codes = {code for code in normalized_codes if code}
     if not normalized_codes:
-        return {"RUB": 1.0, "RUR": 1.0}
+        return {code: 1.0 for code in LOCAL_CURRENCY_CODES}
 
     try:
         response = requests.get(
@@ -120,7 +121,7 @@ def fetch_fx_rates(currency_codes: Iterable[str]) -> Dict[str, float]:
             timeout=15,
         )
         response.raise_for_status()
-        payload = response.json()
+        payload: Dict[str, Any] = response.json()
     except requests.RequestException as exc:
         LOGGER.warning("Не удалось получить курсы ЦБ: %s", exc)
         return {code: 1.0 for code in normalized_codes}
@@ -134,22 +135,22 @@ def fetch_fx_rates(currency_codes: Iterable[str]) -> Dict[str, float]:
     rub_per_base = 1.0
     if base_currency != "RUB":
         rub_rate = rates_data.get("RUB")
-        try:
-            rub_per_base = float(rub_rate)
-        except (TypeError, ValueError):
+        rub_per_base_candidate = _to_float(rub_rate)
+        if not rub_per_base_candidate:
             LOGGER.warning("Не удалось вычислить курс рубля из ответа ЦБ.")
             rub_per_base = 1.0
+        else:
+            rub_per_base = rub_per_base_candidate
 
     result: Dict[str, float] = {}
     for code in normalized_codes:
-        if code in {"RUB", "RUR"}:
+        if code in LOCAL_CURRENCY_CODES:
             result[code] = 1.0
             continue
 
         raw_rate = rates_data.get(code)
-        try:
-            rate_value = float(raw_rate)
-        except (TypeError, ValueError):
+        rate_value = _to_float(raw_rate)
+        if rate_value is None:
             LOGGER.warning("Нет курса для валюты %s", code)
             continue
         if rate_value == 0:
@@ -303,7 +304,7 @@ class MoexClient:
         market_rows = self._table_to_dicts(payload.get("marketdata"))
         return security_rows, market_rows
 
-    def _request(self, path: str, params: Dict[str, str]) -> Dict[str, object]:
+    def _request(self, path: str, params: Dict[str, str]) -> Dict[str, Any]:
         url = f"{self._base_url}/{path.lstrip('/')}"
         last_exc: Exception | None = None
         for attempt in range(1, self._max_retries + 1):
@@ -325,7 +326,9 @@ class MoexClient:
         raise RuntimeError(f"Не удалось получить данные MOEX: {last_exc}") from last_exc
 
     @staticmethod
-    def _table_to_dicts(table: Dict[str, Sequence] | None) -> List[Dict[str, object]]:
+    def _table_to_dicts(
+        table: Mapping[str, Sequence[object]] | None,
+    ) -> List[Dict[str, object]]:
         if not table:
             return []
         columns = table.get("columns", [])
@@ -618,7 +621,7 @@ def prepare_final_portfolio_records(
         faceunit_code = str(faceunit or "").strip().upper()
         fx_rate = fx_rates.get(faceunit_code)
         if fx_rate is None:
-            if faceunit_code in {"", "RUB", "RUR"}:
+            if not faceunit_code or faceunit_code in LOCAL_CURRENCY_CODES:
                 fx_rate = 1.0
             else:
                 LOGGER.warning("Нет курса для валюты %s, использую 1", faceunit_code)

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sqlite3
+import textwrap
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
@@ -12,6 +13,10 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 import requests
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
 
 ROOT_DIR = Path(__file__).resolve().parent
 DB_PATH = ROOT_DIR / "out" / "Operation_VTB.sqlite"
@@ -129,6 +134,23 @@ TARGET_SHARES = {
     "Корпоративная облигация": 35.0,
     "Муниципальная облигация": 15.0,
 }
+
+SUR_ONLY_YIELD_PORTFOLIOS = {
+    "124JAU STANDART",
+    "124JAV IIS-3",
+}
+
+PDF_PAGE_WIDTH, PDF_PAGE_HEIGHT = A4
+PDF_MARGIN = 36
+PDF_FONT_SIZE = 12
+PDF_LINE_HEIGHT = 16
+PDF_WRAP_WIDTH = 92
+PDF_FONT_CANDIDATES = [
+    Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts" / "arial.ttf",
+    Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts" / "Arial.ttf",
+    Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts" / "calibri.ttf",
+    Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts" / "segoeui.ttf",
+]
 
 def round_money(value: Optional[float]) -> float:
     return round(float(value or 0.0) + 1e-9, 2)
@@ -289,6 +311,16 @@ def collect_final_portfolio_stats(
         avg_yield_wap = average(yield_wap_values)
         yield_components = [value for value in [avg_yield, avg_yield_wap] if value is not None]
         average_yield = sum(yield_components) / len(yield_components) if yield_components else 0.0
+
+        if portfolio in SUR_ONLY_YIELD_PORTFOLIOS:
+            # These portfolios require SUR-only YIELD averages pulled directly from Final_Portfolio.
+            sur_yields = [
+                float(row["YIELD"])
+                for row in rows
+                if row["YIELD"] is not None and sanitize_currency(row["FACEUNIT"]) == "SUR"
+            ]
+            sur_average = average(sur_yields)
+            average_yield = sur_average if sur_average is not None else 0.0
 
         coupon_yield_by_currency = {}
         for currency, total in coupon_totals.items():
@@ -1101,7 +1133,7 @@ def build_overall_message(report_context: dict) -> str:
         f"- 💸 Прирост капитала: {overall.get('average_absolute_profit_percent_fmt', '0.00%')}",
         f"- 🏆 Доходность: {overall.get('average_yield_fmt', overall.get('average_portfolio_yield_fmt', '0.00%'))}",
         "-----------------------------------------------------------------",
-        "⛔️ ДЕФОЛТНЫЕ АКТИВЫ📛 Портфель \"IIS-3\"",
+        "⛔️ ДЕФОЛТНЫЕ АКТИВЫ📛",
         "❌ Дефолт",
         format_security_list(default_default_list),
         "⁉️ Тех.Дефолт",
@@ -1237,15 +1269,90 @@ def split_message(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> List[str]:
     return chunks
 
 
-def send_telegram_report(report_context: dict) -> None:
+
+def _wrap_pdf_lines(messages: List[str]) -> List[str]:
+    wrapper = textwrap.TextWrapper(
+        width=PDF_WRAP_WIDTH,
+        replace_whitespace=False,
+        drop_whitespace=False,
+        expand_tabs=False,
+        break_long_words=True,
+    )
+    lines: List[str] = []
+    for idx, message in enumerate(messages):
+        inner_lines = message.splitlines() or [""]
+        for raw_line in inner_lines:
+            normalized = raw_line.rstrip("\r")
+            wrapped = wrapper.wrap(normalized)
+            if not wrapped:
+                lines.append("")
+            else:
+                lines.extend(wrapped)
+        if idx < len(messages) - 1:
+            lines.extend(["", "-" * 80, ""])
+    return lines or [""]
+
+
+def _locate_pdf_font() -> Path:
+    for candidate in PDF_FONT_CANDIDATES:
+        if candidate and candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        "Не найден доступный TrueType-шрифт для PDF. Обновите список PDF_FONT_CANDIDATES."
+    )
+
+
+PDF_FONT_NAME = "VTB_Report_Font"
+_PDF_FONT_REGISTERED = False
+
+
+def ensure_pdf_font() -> str:
+    global _PDF_FONT_REGISTERED
+    if _PDF_FONT_REGISTERED:
+        return PDF_FONT_NAME
+    font_path = _locate_pdf_font()
+    pdfmetrics.registerFont(TTFont(PDF_FONT_NAME, str(font_path)))
+    _PDF_FONT_REGISTERED = True
+    return PDF_FONT_NAME
+
+
+def export_report_pdf(messages: List[str], output_path: Path) -> Path:
+    output_path = Path(output_path)
+    if not messages:
+        raise ValueError("Отчёт пуст — нет данных для PDF.")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = _wrap_pdf_lines(messages)
+    font_name = ensure_pdf_font()
+
+    pdf_canvas = canvas.Canvas(str(output_path), pagesize=A4)
+    pdf_canvas.setAuthor("VTB Portfolio Assistant")
+    pdf_canvas.setTitle("VTB Portfolio Report")
+    pdf_canvas.setSubject("Автоматический анализ портфелей ВТБ")
+    pdf_canvas.setCreator("ANALIZ_VTB.py")
+
+    pdf_canvas.setFont(font_name, PDF_FONT_SIZE)
+    y_position = PDF_PAGE_HEIGHT - PDF_MARGIN
+    for line in lines:
+        if y_position < PDF_MARGIN:
+            pdf_canvas.showPage()
+            pdf_canvas.setFont(font_name, PDF_FONT_SIZE)
+            y_position = PDF_PAGE_HEIGHT - PDF_MARGIN
+        pdf_canvas.drawString(PDF_MARGIN, y_position, line)
+        y_position -= PDF_LINE_HEIGHT
+
+    pdf_canvas.save()
+    LOGGER.info("PDF report saved to %s", output_path)
+    return output_path
+
+
+def send_telegram_messages(messages: List[str]) -> None:
     token, chat_ids = load_telegram_settings()
     if not token or not chat_ids:
-        print("Telegram: пропущено (нет токена или chat_id).")
+        print("Telegram: настройки отсутствуют (нет токена или chat_id).")
         return
 
-    base_messages = build_report_messages(report_context)
     for chat_id in chat_ids:
-        for message in base_messages:
+        for message in messages:
             for chunk in split_message(message):
                 response = requests.post(
                     f"{TELEGRAM_API_URL}/bot{token}/sendMessage",
@@ -1269,7 +1376,11 @@ def send_telegram_report(report_context: dict) -> None:
                     raise SystemExit(
                         f"Telegram отклонил сообщение (chat_id={chat_id}): {description}"
                     )
-def main() -> None:
+
+
+def run_analysis_pipeline(
+    send_telegram: bool = False, pdf_path: Optional[Path] = None
+) -> List[str]:
     ensure_database_available(DB_PATH)
     creation_date = date.today().isoformat()
 
@@ -1281,7 +1392,7 @@ def main() -> None:
     final_stats, portfolio_rows = collect_final_portfolio_stats(conn)
     if not final_stats:
         print("No active portfolios found in Final_Portfolio.")
-        return
+        return []
 
     default_identifiers_map = {
         portfolio: data.get("default_identifiers", set()) for portfolio, data in final_stats.items()
@@ -1328,10 +1439,20 @@ def main() -> None:
         rankings,
         abnormal_yields,
     )
-    send_telegram_report(report_context)
+
+    messages = build_report_messages(report_context)
+    if pdf_path:
+        export_report_pdf(messages, Path(pdf_path))
+    if send_telegram:
+        send_telegram_messages(messages)
 
     print(f"Inserted rows into Analiz_Portfolio: {added_rows}")
     print("Excel report saved to OUTPUT_Analiz_portfolio.xlsx")
+    return messages
+
+
+def main() -> None:
+    run_analysis_pipeline()
 
 
 if __name__ == "__main__":
@@ -1339,4 +1460,3 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         raise SystemExit(f"Analysis failed: {exc}")
-
